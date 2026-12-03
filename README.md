@@ -84,6 +84,13 @@ sudo apt-get update
 sudo apt-get install libcowsql-dev
 ```
 
+If you are on an openSUSE system, you can install the development package from
+the distribution repositories:
+
+```
+sudo zypper install cowsql-devel
+```
+
 Build
 -----
 
