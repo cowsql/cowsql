@@ -1016,6 +1016,7 @@ static int vfsWalWrite(struct vfsWal *w,
 	uint32_t page_size;
 	unsigned index;
 	struct vfsFrame *frame;
+	int rv;
 
 	/* WAL header. */
 	if (offset == 0) {
@@ -1031,7 +1032,15 @@ static int vfsWalWrite(struct vfsWal *w,
 	assert(page_size > 0);
 
 	/* This is a WAL frame write. We expect either a frame
-	 * header or page write. */
+	 * header or page write.
+	 *
+	 * A new frame is created by whichever of the two writes comes first:
+	 * SQLite up to 3.54 writes the header first, while since 3.55 it
+	 * writes the page first (except for the padding frame that reaches a
+	 * sync point, which cowsql never uses since it runs with
+	 * synchronous=OFF). Both writes happen within the same call to
+	 * walWriteOneFrame(), so a frame is never observed with only one of
+	 * the two parts written. */
 	if (amount == FORMAT__WAL_FRAME_HDR_SIZE) {
 		/* Frame header write. */
 		assert(((offset - VFS__WAL_HEADER_SIZE) %
@@ -1040,9 +1049,9 @@ static int vfsWalWrite(struct vfsWal *w,
 		index =
 		    (unsigned)formatWalCalcFrameIndex((int)page_size, offset);
 
-		vfsWalFrameGet(w, index, page_size, &frame);
-		if (frame == NULL) {
-			return SQLITE_NOMEM;
+		rv = vfsWalFrameGet(w, index, page_size, &frame);
+		if (rv != SQLITE_OK) {
+			return rv;
 		}
 		memcpy(frame->header, buf, (size_t)amount);
 	} else {
@@ -1055,11 +1064,15 @@ static int vfsWalWrite(struct vfsWal *w,
 		index =
 		    (unsigned)formatWalCalcFrameIndex((int)page_size, offset);
 
-		/* The header for the this frame must already
-		 * have been written, so the page is there. */
+		/* Overwrite the page of an existing frame, or create the frame
+		 * if its header has not been written yet. */
 		frame = vfsWalFrameLookup(w, index);
-
-		assert(frame != NULL);
+		if (frame == NULL) {
+			rv = vfsWalFrameGet(w, index, page_size, &frame);
+			if (rv != SQLITE_OK) {
+				return rv;
+			}
+		}
 
 		memcpy(frame->page, buf, (size_t)amount);
 	}
