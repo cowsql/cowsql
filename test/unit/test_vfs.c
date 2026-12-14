@@ -866,6 +866,258 @@ TEST(VfsWrite, beyondLast, setUp, tearDown, 0, NULL)
 	return MUNIT_OK;
 }
 
+/* Size of a WAL frame with 512-byte pages. */
+#define WAL_FRAME_SIZE_512 (FORMAT__WAL_FRAME_HDR_SIZE + 512)
+
+/* Offset of the header of the n'th WAL frame (1-based) with 512-byte pages. */
+#define WAL_FRAME_OFFSET_512(N) \
+	(FORMAT__WAL_HDR_SIZE + ((N)-1) * WAL_FRAME_SIZE_512)
+
+/* Create the main database file and its WAL, and write the WAL header, with a
+ * page size of 512 bytes. */
+static sqlite3_file *__file_create_wal(struct fixture *f, sqlite3_file **db)
+{
+	sqlite3_file *wal;
+	uint8_t header[FORMAT__WAL_HDR_SIZE];
+	void *buf_page_1 = __buf_page_1();
+	int rc;
+
+	*db = __file_create_main_db(f);
+	rc = (*db)->pMethods->xWrite(*db, buf_page_1, 512, 0);
+	munit_assert_int(rc, ==, 0);
+	free(buf_page_1);
+
+	wal = __file_create(&f->vfs, "test.db-wal", SQLITE_OPEN_WAL);
+
+	memset(header, 0, sizeof header);
+	header[10] = 2; /* Page size 512, big-endian. */
+	rc = wal->pMethods->xWrite(wal, header, sizeof header, 0);
+	munit_assert_int(rc, ==, 0);
+
+	return wal;
+}
+
+/* Fill the header of a WAL frame. Only the page number and the commit marker
+ * matter to the VFS. */
+static void __wal_frame_header(uint8_t header[FORMAT__WAL_FRAME_HDR_SIZE],
+			       uint8_t page_number,
+			       uint8_t commit)
+{
+	memset(header, 0, FORMAT__WAL_FRAME_HDR_SIZE);
+	header[3] = page_number;
+	header[7] = commit;
+	header[23] = 0xff; /* Last byte of the second checksum. */
+}
+
+/* Write the n'th WAL frame, with the given header and a page filled with the
+ * given byte, writing the page either before or after the header. */
+static void __wal_frame_write(sqlite3_file *wal,
+			      unsigned n,
+			      const uint8_t header[FORMAT__WAL_FRAME_HDR_SIZE],
+			      uint8_t fill,
+			      bool page_first)
+{
+	uint8_t page[512];
+	sqlite3_int64 offset = WAL_FRAME_OFFSET_512(n);
+	int rc;
+
+	memset(page, fill, sizeof page);
+
+	if (page_first) {
+		rc = wal->pMethods->xWrite(wal, page, sizeof page,
+					   offset + FORMAT__WAL_FRAME_HDR_SIZE);
+		munit_assert_int(rc, ==, 0);
+	}
+	rc = wal->pMethods->xWrite(wal, header, FORMAT__WAL_FRAME_HDR_SIZE,
+				   offset);
+	munit_assert_int(rc, ==, 0);
+	if (!page_first) {
+		rc = wal->pMethods->xWrite(wal, page, sizeof page,
+					   offset + FORMAT__WAL_FRAME_HDR_SIZE);
+		munit_assert_int(rc, ==, 0);
+	}
+}
+
+/* Read back the n'th WAL frame and check that it has the given header and a
+ * page filled with the given byte, whether read as header, checksum, page or
+ * whole frame. */
+static void __wal_frame_check(sqlite3_file *wal,
+			      unsigned n,
+			      const uint8_t header[FORMAT__WAL_FRAME_HDR_SIZE],
+			      uint8_t fill)
+{
+	uint8_t buf[WAL_FRAME_SIZE_512];
+	uint8_t page[512];
+	sqlite3_int64 offset = WAL_FRAME_OFFSET_512(n);
+	int rc;
+
+	memset(page, fill, sizeof page);
+
+	rc = wal->pMethods->xRead(wal, buf, FORMAT__WAL_FRAME_HDR_SIZE, offset);
+	munit_assert_int(rc, ==, 0);
+	munit_assert_memory_equal(FORMAT__WAL_FRAME_HDR_SIZE, buf, header);
+
+	rc = wal->pMethods->xRead(wal, buf, 8, offset + 16);
+	munit_assert_int(rc, ==, 0);
+	munit_assert_memory_equal(8, buf, header + 16);
+
+	rc = wal->pMethods->xRead(wal, buf, 512,
+				  offset + FORMAT__WAL_FRAME_HDR_SIZE);
+	munit_assert_int(rc, ==, 0);
+	munit_assert_memory_equal(512, buf, page);
+
+	rc = wal->pMethods->xRead(wal, buf, WAL_FRAME_SIZE_512, offset);
+	munit_assert_int(rc, ==, 0);
+	munit_assert_memory_equal(FORMAT__WAL_FRAME_HDR_SIZE, buf, header);
+	munit_assert_memory_equal(512, buf + FORMAT__WAL_FRAME_HDR_SIZE, page);
+}
+
+/* Check that the WAL holds no frame after the n'th. */
+static void __wal_frame_count_check(sqlite3_file *wal, unsigned n)
+{
+	uint8_t buf[FORMAT__WAL_FRAME_HDR_SIZE];
+	int rc;
+
+	rc = wal->pMethods->xRead(wal, buf, sizeof buf,
+				  WAL_FRAME_OFFSET_512(n + 1));
+	munit_assert_int(rc, ==, SQLITE_IOERR_SHORT_READ);
+}
+
+static void __wal_close(sqlite3_file *db, sqlite3_file *wal)
+{
+	int rc;
+
+	rc = wal->pMethods->xClose(wal);
+	munit_assert_int(rc, ==, 0);
+	free(wal);
+
+	rc = db->pMethods->xClose(db);
+	munit_assert_int(rc, ==, 0);
+	free(db);
+}
+
+/* Write WAL frames with the frame header before the page, as SQLite does up to
+ * version 3.54. */
+TEST(VfsWrite, walFrameHeaderFirst, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3_file *db;
+	sqlite3_file *wal = __file_create_wal(f, &db);
+	uint8_t header1[FORMAT__WAL_FRAME_HDR_SIZE];
+	uint8_t header2[FORMAT__WAL_FRAME_HDR_SIZE];
+
+	(void)params;
+
+	__wal_frame_header(header1, 1, 0);
+	__wal_frame_header(header2, 2, 2);
+
+	__wal_frame_write(wal, 1, header1, 1, false);
+	__wal_frame_write(wal, 2, header2, 2, false);
+
+	__wal_frame_check(wal, 1, header1, 1);
+	__wal_frame_check(wal, 2, header2, 2);
+	__wal_frame_count_check(wal, 2);
+
+	__wal_close(db, wal);
+
+	return MUNIT_OK;
+}
+
+/* Write WAL frames with the page before the frame header, as SQLite does since
+ * version 3.55. */
+TEST(VfsWrite, walFramePageFirst, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3_file *db;
+	sqlite3_file *wal = __file_create_wal(f, &db);
+	uint8_t header1[FORMAT__WAL_FRAME_HDR_SIZE];
+	uint8_t header2[FORMAT__WAL_FRAME_HDR_SIZE];
+	uint8_t page[512];
+	int rc;
+
+	(void)params;
+
+	__wal_frame_header(header1, 1, 0);
+	__wal_frame_header(header2, 2, 2);
+
+	__wal_frame_write(wal, 1, header1, 1, true);
+	__wal_frame_write(wal, 2, header2, 2, true);
+
+	/* Each header write found the frame created by the page write instead
+	 * of creating another one. */
+	__wal_frame_check(wal, 1, header1, 1);
+	__wal_frame_check(wal, 2, header2, 2);
+	__wal_frame_count_check(wal, 2);
+
+	/* Overwriting the page of a frame of the transaction, as SQLite does
+	 * when a page changes again before the commit, keeps its header. */
+	memset(page, 3, sizeof page);
+	rc = wal->pMethods->xWrite(
+	    wal, page, sizeof page,
+	    WAL_FRAME_OFFSET_512(1) + FORMAT__WAL_FRAME_HDR_SIZE);
+	munit_assert_int(rc, ==, 0);
+	__wal_frame_check(wal, 1, header1, 3);
+	__wal_frame_check(wal, 2, header2, 2);
+	__wal_frame_count_check(wal, 2);
+
+	__wal_close(db, wal);
+
+	return MUNIT_OK;
+}
+
+/* Frames of the same transaction may be written in either order. */
+TEST(VfsWrite, walFrameMixedOrder, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3_file *db;
+	sqlite3_file *wal = __file_create_wal(f, &db);
+	uint8_t header1[FORMAT__WAL_FRAME_HDR_SIZE];
+	uint8_t header2[FORMAT__WAL_FRAME_HDR_SIZE];
+	uint8_t header3[FORMAT__WAL_FRAME_HDR_SIZE];
+
+	(void)params;
+
+	__wal_frame_header(header1, 1, 0);
+	__wal_frame_header(header2, 2, 0);
+	__wal_frame_header(header3, 3, 3);
+
+	__wal_frame_write(wal, 1, header1, 1, true);
+	__wal_frame_write(wal, 2, header2, 2, false);
+	__wal_frame_write(wal, 3, header3, 3, true);
+
+	__wal_frame_check(wal, 1, header1, 1);
+	__wal_frame_check(wal, 2, header2, 2);
+	__wal_frame_check(wal, 3, header3, 3);
+	__wal_frame_count_check(wal, 3);
+
+	__wal_close(db, wal);
+
+	return MUNIT_OK;
+}
+
+/* A page write can't create a frame more than one past the last. */
+TEST(VfsWrite, walFramePageBeyondLast, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3_file *db;
+	sqlite3_file *wal = __file_create_wal(f, &db);
+	uint8_t page[512];
+	int rc;
+
+	(void)params;
+
+	memset(page, 1, sizeof page);
+	rc = wal->pMethods->xWrite(
+	    wal, page, sizeof page,
+	    WAL_FRAME_OFFSET_512(2) + FORMAT__WAL_FRAME_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_IOERR_WRITE);
+	__wal_frame_count_check(wal, 0);
+
+	__wal_close(db, wal);
+
+	return MUNIT_OK;
+}
+
 /******************************************************************************
  *
  * xTruncate
